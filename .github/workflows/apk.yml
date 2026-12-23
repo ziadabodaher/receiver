@@ -1,0 +1,292 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/apk.yml']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Create project
+        run: |
+          OWNER=$(echo "$GITHUB_REPOSITORY_OWNER" | tr 'A-Z' 'a-z')
+          REPO="${GITHUB_REPOSITORY#*/}"
+          M=app/src/main
+          mkdir -p $M/java/tv/receiver/app $M/res/drawable
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'receiver'
+          include ':app'
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx3g
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'tv.receiver.app'
+            compileSdk 34
+            defaultConfig {
+              applicationId 'tv.receiver.app'
+              minSdk 23
+              targetSdk 34
+              versionCode 1
+              versionName '1.0'
+            }
+            compileOptions {
+              sourceCompatibility JavaVersion.VERSION_11
+              targetCompatibility JavaVersion.VERSION_11
+            }
+          }
+          dependencies {
+            implementation platform('org.jetbrains.kotlin:kotlin-bom:1.8.22')
+            implementation 'androidx.media3:media3-exoplayer:1.4.1'
+            implementation 'androidx.media3:media3-exoplayer-hls:1.4.1'
+            implementation 'androidx.media3:media3-exoplayer-dash:1.4.1'
+            implementation 'androidx.media3:media3-ui:1.4.1'
+          }
+          EOF
+
+          cat > $M/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET" />
+            <application
+                android:label="ريسيفر"
+                android:icon="@drawable/ic"
+                android:usesCleartextTraffic="true"
+                android:hardwareAccelerated="true"
+                android:supportsRtl="true"
+                android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity
+                  android:name=".MainActivity"
+                  android:exported="true"
+                  android:launchMode="singleTask"
+                  android:screenOrientation="portrait"
+                  android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN" />
+                  <category android:name="android.intent.category.LAUNCHER" />
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+
+          cat > $M/res/drawable/ic.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+            <path android:fillColor="#14231F" android:pathData="M0,0h108v108h-108z" />
+            <path android:fillColor="#F1F6F3" android:pathData="M24,36h60v40h-60z" />
+            <path android:fillColor="#FF7A59" android:pathData="M47,45l18,11l-18,11z" />
+            <path android:strokeColor="#F1F6F3" android:strokeWidth="4" android:pathData="M40,22l14,14l14,-14" />
+          </vector>
+          EOF
+
+          cat > $M/java/tv/receiver/app/MainActivity.java <<'EOF'
+          package tv.receiver.app;
+
+          import android.app.Activity;
+          import android.content.pm.ActivityInfo;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebResourceError;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.LinearLayout;
+          import androidx.media3.common.AudioAttributes;
+          import androidx.media3.common.C;
+          import androidx.media3.common.MediaItem;
+          import androidx.media3.common.MimeTypes;
+          import androidx.media3.common.PlaybackException;
+          import androidx.media3.common.Player;
+          import androidx.media3.datasource.DefaultDataSource;
+          import androidx.media3.datasource.DefaultHttpDataSource;
+          import androidx.media3.exoplayer.ExoPlayer;
+          import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+          import androidx.media3.ui.PlayerView;
+          import java.util.HashMap;
+          import java.util.Map;
+
+          public class MainActivity extends Activity {
+            static final String SITE = "https://__OWNER__.github.io/__REPO__/";
+            static final String AGENT = "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 "
+                + "(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36";
+            WebView web;
+            PlayerView view;
+            ExoPlayer player;
+            DefaultHttpDataSource.Factory http;
+            String url;
+            int number;
+            boolean triedHls, full;
+
+            @Override protected void onCreate(Bundle state) {
+              super.onCreate(state);
+              http = new DefaultHttpDataSource.Factory()
+                  .setAllowCrossProtocolRedirects(true).setUserAgent(AGENT);
+              player = new ExoPlayer.Builder(this)
+                  .setMediaSourceFactory(new DefaultMediaSourceFactory(this)
+                      .setDataSourceFactory(new DefaultDataSource.Factory(this, http)))
+                  .build();
+              player.setAudioAttributes(new AudioAttributes.Builder()
+                  .setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true);
+              player.setPlayWhenReady(true);
+              player.addListener(new Player.Listener() {
+                @Override public void onIsPlayingChanged(boolean playing) {
+                  view.setKeepScreenOn(playing);
+                  if (playing) tell("playing");
+                }
+                @Override public void onPlayerError(PlaybackException e) {
+                  if (url == null) return;
+                  if (e.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                    player.seekToDefaultPosition();
+                    player.prepare();
+                  } else if (!triedHls) {
+                    triedHls = true;
+                    start(true);
+                  } else {
+                    tell("error");
+                  }
+                }
+              });
+
+              view = new PlayerView(this);
+              view.setBackgroundColor(Color.BLACK);
+              view.setPlayer(player);
+              view.setFullscreenButtonClickListener(on -> setFull(!full));
+
+              web = new WebView(this);
+              web.setBackgroundColor(Color.rgb(20, 35, 31));
+              WebSettings s = web.getSettings();
+              s.setJavaScriptEnabled(true);
+              s.setDomStorageEnabled(true);
+              s.setAllowFileAccess(false);
+              s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
+              web.addJavascriptInterface(new Bridge(), "RX");
+              web.setWebViewClient(new WebViewClient() {
+                @Override public boolean shouldOverrideUrlLoading(WebView w, WebResourceRequest r) {
+                  return !String.valueOf(r.getUrl()).startsWith(SITE);
+                }
+                @Override public void onReceivedError(WebView w, WebResourceRequest r, WebResourceError e) {
+                  if (r.isForMainFrame()) {
+                    w.loadDataWithBaseURL(null, "<html dir='rtl'><meta charset='utf-8'>"
+                        + "<meta name='viewport' content='width=device-width'>"
+                        + "<body style='background:#14231f;color:#fff;font:18px sans-serif;text-align:center;padding:40px'>"
+                        + "<p>تعذّر الاتصال بالإنترنت</p><a style='color:#ff7a59' href='" + SITE + "'>إعادة المحاولة</a>",
+                        "text/html", "utf-8", null);
+                  }
+                }
+              });
+
+              LinearLayout box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              box.setBackgroundColor(Color.BLACK);
+              box.addView(view, new LinearLayout.LayoutParams(-1, smallHeight()));
+              box.addView(web, new LinearLayout.LayoutParams(-1, 0, 1));
+              setContentView(box);
+              web.loadUrl(SITE);
+            }
+
+            int smallHeight() {
+              android.util.DisplayMetrics d = getResources().getDisplayMetrics();
+              return Math.min(d.widthPixels, d.heightPixels) * 9 / 16;
+            }
+
+            void setFull(boolean on) {
+              full = on;
+              setRequestedOrientation(on ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                  : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+              web.setVisibility(on ? View.GONE : View.VISIBLE);
+              view.setLayoutParams(new LinearLayout.LayoutParams(-1, on ? -1 : smallHeight()));
+              getWindow().getDecorView().setSystemUiVisibility(on
+                  ? View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                      | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY : 0);
+            }
+
+            void start(boolean hls) {
+              MediaItem.Builder b = new MediaItem.Builder().setUri(Uri.parse(url));
+              if (hls) b.setMimeType(MimeTypes.APPLICATION_M3U8);
+              player.setMediaItem(b.build());
+              player.prepare();
+              player.play();
+            }
+
+            void tell(String what) {
+              web.evaluateJavascript("window.nativeState&&nativeState(" + number + ",'" + what + "')", null);
+            }
+
+            class Bridge {
+              @JavascriptInterface public void play(int no, String u, String agent, String referrer) {
+                runOnUiThread(() -> {
+                  if (u == null || !u.matches("(?i)https?://.*")) return;
+                  number = no;
+                  url = u;
+                  triedHls = u.toLowerCase().contains(".m3u8");
+                  http.setUserAgent(agent == null || agent.isEmpty() ? AGENT : agent);
+                  Map<String, String> h = new HashMap<>();
+                  if (referrer != null && !referrer.isEmpty()) h.put("Referer", referrer);
+                  http.setDefaultRequestProperties(h);
+                  start(triedHls);
+                });
+              }
+              @JavascriptInterface public void stop() {
+                runOnUiThread(() -> { url = null; player.stop(); player.clearMediaItems(); });
+              }
+            }
+
+            @Override protected void onStop() {
+              super.onStop();
+              player.stop();
+            }
+
+            @Override protected void onStart() {
+              super.onStart();
+              if (url != null) {
+                player.seekToDefaultPosition();
+                player.prepare();
+              }
+            }
+
+            @Override protected void onDestroy() {
+              player.release();
+              web.destroy();
+              super.onDestroy();
+            }
+
+            @Override public void onBackPressed() {
+              if (full) setFull(false); else super.onBackPressed();
+            }
+          }
+          EOF
+          sed -i "s|__OWNER__|$OWNER|; s|__REPO__|$REPO|" $M/java/tv/receiver/app/MainActivity.java
+
+      - name: Build
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" > /dev/null || true
+          curl -fsSL -o /tmp/gradle.zip https://services.gradle.org/distributions/gradle-8.7-bin.zip
+          unzip -q /tmp/gradle.zip -d /tmp
+          /tmp/gradle-8.7/bin/gradle --no-daemon :app:assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk receiver.apk
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete app -R "$GITHUB_REPOSITORY" --cleanup-tag -y || true
+          gh release create app receiver.apk -R "$GITHUB_REPOSITORY" --target main --title "Receiver APK" --notes "receiver.apk"
